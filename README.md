@@ -1,6 +1,7 @@
 # Temperature-Based Fan Speed Controller
 
-Embedded systems project for an ATmega32 running at 16 MHz.
+Embedded systems project for an ATmega32 running at 16 MHz, with an optional
+Python AI module for medical temperature classification.
 
 ## Overview
 
@@ -12,6 +13,11 @@ status display, and an INT0 emergency overheat interrupt.
 
 - `Embeded.pdsprj` - Proteus simulation project.
 - `Embeded11.txt` - AVR C source code for the controller.
+- `uart_ai_additions.c` - UART additions for connecting the MCU to the AI module.
+- `serial_bridge.py` - Serial bridge between the MCU/Proteus COMPIM and Python.
+- `train.py` - Model training script.
+- `demo.py` - Local live demo for the trained model.
+- `best_model.pkl`, `rf_model.pkl`, `svm_model.pkl`, `scaler.pkl` - Trained model artifacts.
 
 ## Hardware Connections
 
@@ -31,3 +37,15 @@ status display, and an INT0 emergency overheat interrupt.
 - PWM motor speed control using Timer0.
 - Periodic temperature sampling using Timer1.
 - LCD display for temperature and fan state.
+- Optional UART-connected AI diagnosis workflow.
+
+## Python AI Demo
+
+Install the required Python packages, then run:
+
+```bash
+python demo.py
+```
+
+The demo accepts temperature readings and predicts the patient temperature state
+using the trained model artifacts in this repository.
