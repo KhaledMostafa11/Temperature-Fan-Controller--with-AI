@@ -1,0 +1,25 @@
+# Proteus generated files
+*.workspace
+*.PWI
+*.pwi
+*.log
+*.bak
+*.tmp
+
+# AVR/build outputs
+*.elf
+*.hex
+*.eep
+*.o
+*.obj
+*.map
+*.lss
+*.lst
+*.sym
+*.d
+
+# Editor/OS files
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

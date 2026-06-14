@@ -1,0 +1,332 @@
+/*
+ * ============================================================
+ *  Temperature-Based Fan Speed Controller
+ *  Course  : SBES162 - Embedded Systems in Medical Equipment
+ *  MCU     : ATmega32 @ 16 MHz
+ *  Author  : Cairo University - HEM Program
+ * ============================================================
+ *
+ *  Hardware connections:
+ *  - LM35  VOUT  --> PA0 (ADC channel 0)
+ *  - LCD   RS    --> PD0
+ *  - LCD   EN    --> PD1
+ *  - LCD   D4-D7 --> PC4-PC7
+ *  - L293D ENA   --> PB3 (OC0, PWM output)
+ *  - L293D IN1   --> PB2
+ *  - L293D IN2   --> PB1
+ *  - BUTTON      --> PD2 (INT0, with 10k pull-up to VCC)
+ *
+ *  Features:
+ *  1. Automatic fan speed control based on temperature
+ *  2. Emergency overheat alert via INT0 interrupt
+ *  3. Timer0 PWM for motor speed + Timer1 for 1-second sampling
+ * ============================================================
+ */
+#define F_CPU 16000000UL    // ← ADD THIS LINE FIRST
+
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
+#include <stdio.h>
+
+/* ── Temperature thresholds (°C) ─────────────────────────── */
+#define TEMP_COLD        25
+#define TEMP_WARM        35
+#define TEMP_OVERHEAT    40
+
+/* ── PWM duty cycle values (0-255) ───────────────────────── */
+#define FAN_OFF          0
+#define FAN_SLOW         80
+#define FAN_MEDIUM       160
+#define FAN_FULL         255
+
+/* ── LCD pin definitions ─────────────────────────────────── */
+#define LCD_PORT         PORTC
+#define LCD_DDR          DDRC
+#define LCD_CTRL_PORT    PORTD
+#define LCD_CTRL_DDR     DDRD
+#define LCD_RS           PD0
+#define LCD_EN           PD1
+
+/* ── Global state flags ──────────────────────────────────── */
+volatile uint8_t  overheat_flag   = 0;   /* set by INT0 ISR  */
+volatile uint8_t  sample_flag     = 0;   /* set by Timer1 ISR */
+volatile uint16_t seconds_counter = 0;   /* elapsed seconds  */
+
+/* ═══════════════════════════════════════════════════════════
+ *  LCD DRIVER  (4-bit mode, HD44780 compatible)
+ * ═══════════════════════════════════════════════════════════ */
+
+static void lcd_pulse_enable(void)
+{
+    LCD_CTRL_PORT |=  (1 << LCD_EN);
+    _delay_us(1);
+    LCD_CTRL_PORT &= ~(1 << LCD_EN);
+    _delay_us(50);
+}
+
+static void lcd_send_nibble(uint8_t nibble)
+{
+    /* nibble goes on PC4-PC7 */
+    LCD_PORT = (LCD_PORT & 0x0F) | (nibble << 4);
+    lcd_pulse_enable();
+}
+
+static void lcd_send_byte(uint8_t byte, uint8_t is_data)
+{
+    if (is_data)
+        LCD_CTRL_PORT |=  (1 << LCD_RS);   /* data mode  */
+    else
+        LCD_CTRL_PORT &= ~(1 << LCD_RS);   /* command mode */
+
+    lcd_send_nibble(byte >> 4);            /* high nibble first */
+    lcd_send_nibble(byte & 0x0F);          /* then low nibble  */
+    _delay_us(50);
+}
+
+#define lcd_cmd(c)   lcd_send_byte((c), 0)
+#define lcd_char(c)  lcd_send_byte((c), 1)
+
+static void lcd_init(void)
+{
+    LCD_DDR      |= 0xF0;                  /* PC4-PC7 as output */
+    LCD_CTRL_DDR |= (1 << LCD_RS) | (1 << LCD_EN);
+
+    _delay_ms(50);                         /* power-on delay    */
+
+    /* initialise in 4-bit mode (3× special sequence) */
+    lcd_send_nibble(0x03); _delay_ms(5);
+    lcd_send_nibble(0x03); _delay_ms(1);
+    lcd_send_nibble(0x03); _delay_ms(1);
+    lcd_send_nibble(0x02);                 /* switch to 4-bit   */
+
+    lcd_cmd(0x28);                         /* 2 lines, 5×8 font */
+    lcd_cmd(0x0C);                         /* display ON, cursor OFF */
+    lcd_cmd(0x06);                         /* auto-increment    */
+    lcd_cmd(0x01);                         /* clear display     */
+    _delay_ms(2);
+}
+
+static void lcd_set_cursor(uint8_t row, uint8_t col)
+{
+    uint8_t addr = (row == 0) ? 0x80 : 0xC0;
+    lcd_cmd(addr + col);
+}
+
+static void lcd_print(const char *str)
+{
+    while (*str)
+        lcd_char((uint8_t)(*str++));
+}
+
+static void lcd_clear(void)
+{
+    lcd_cmd(0x01);
+    _delay_ms(2);
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  ADC DRIVER
+ * ═══════════════════════════════════════════════════════════ */
+
+static void adc_init(void)
+{
+    ADMUX  = (1 << REFS0);                 /* AVcc reference, channel 0 */
+    ADCSRA = (1 << ADEN)                   /* enable ADC                */
+           | (1 << ADPS2)                  /* prescaler = 128           */
+           | (1 << ADPS1)                  /* → 16MHz/128 = 125kHz      */
+           | (1 << ADPS0);
+}
+
+static uint16_t adc_read(uint8_t channel)
+{
+    ADMUX  = (ADMUX & 0xF0) | (channel & 0x0F);
+    ADCSRA |= (1 << ADSC);                 /* start conversion          */
+    while (ADCSRA & (1 << ADSC));          /* wait until complete       */
+    return ADC;
+}
+
+/* ── Convert raw ADC value to temperature in tenths of °C ── */
+/*    LM35: 10 mV/°C  |  AVcc = 5 V  |  ADC resolution = 10 bit
+ *    Temp(°C) = ADC × 5000 / (1024 × 10)  = ADC × 500 / 1024
+ *    We keep one decimal place: result is °C × 10              */
+static int16_t adc_to_temp_tenth(uint16_t raw)
+{
+    return (int16_t)((uint32_t)raw * 5000UL / 1024UL);
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  TIMER0  –  Fast PWM for fan speed  (OC0 = PB3)
+ * ═══════════════════════════════════════════════════════════ */
+
+static void timer0_pwm_init(void)
+{
+    DDRB  |= (1 << PB3);                   /* OC0 pin as output         */
+
+    /* Fast PWM, non-inverting, prescaler = 64
+     * PWM frequency = 16MHz / (64 × 256) ≈ 977 Hz                     */
+    TCCR0  = (1 << WGM00) | (1 << WGM01)  /* Fast PWM mode             */
+           | (1 << COM01)                  /* clear OC0 on compare      */
+           | (1 << CS01)  | (1 << CS00);  /* prescaler = 64            */
+
+    OCR0   = FAN_OFF;                      /* start with fan off        */
+}
+
+static void fan_set_speed(uint8_t duty)
+{
+    DDRB  |= (1 << PB1) | (1 << PB2);     /* direction pins as output  */
+
+    if (duty == FAN_OFF) {
+        OCR0 = 0;
+        PORTB &= ~((1 << PB1) | (1 << PB2));
+    } else {
+        PORTB |=  (1 << PB2);              /* IN1 = HIGH                */
+        PORTB &= ~(1 << PB1);             /* IN2 = LOW  → forward      */
+        OCR0   = duty;
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  TIMER1  –  CTC mode, fires ISR every 1 second
+ * ═══════════════════════════════════════════════════════════ */
+
+static void timer1_init(void)
+{
+    /* CTC mode, prescaler = 1024
+     * OCR1A = 16 000 000 / (1024 × 1) - 1 = 15624                     */
+    TCCR1B = (1 << WGM12)                  /* CTC mode                  */
+           | (1 << CS12) | (1 << CS10);   /* prescaler = 1024          */
+    OCR1A  = 1562;
+    TIMSK |= (1 << OCIE1A);               /* enable compare interrupt  */
+}
+
+/* ── Timer1 ISR: fires every 1 second ─────────────────────── */
+ISR(TIMER1_COMPA_vect)
+{
+    sample_flag = 1;
+    seconds_counter++;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  INT0  –  External interrupt on PD2 (button)
+ *           Simulates an emergency overheat event
+ * ═══════════════════════════════════════════════════════════ */
+
+static void int0_init(void)
+{
+    DDRD  &= ~(1 << PD2);                  /* PD2 as input              */
+    PORTD |=  (1 << PD2);                  /* enable internal pull-up   */
+
+    MCUCR |= (1 << ISC01);                 /* trigger on falling edge   */
+    GICR  |= (1 << INT0);                  /* enable INT0               */
+}
+
+/* ── INT0 ISR: button pressed → emergency overheat ────────── */
+ISR(INT0_vect)
+{
+    overheat_flag = 1;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  LCD DISPLAY HELPERS
+ * ═══════════════════════════════════════════════════════════ */
+
+static void display_normal(int16_t temp_tenth, uint8_t fan_duty)
+{
+    char line1[17], line2[17];
+    int  t_int  = temp_tenth / 10;
+    int  t_frac = temp_tenth % 10;
+
+    const char *fan_str;
+    if      (fan_duty == FAN_OFF)    fan_str = "OFF   ";
+    else if (fan_duty == FAN_SLOW)   fan_str = "SLOW  ";
+    else if (fan_duty == FAN_MEDIUM) fan_str = "MEDIUM";
+    else                             fan_str = "FULL  ";
+
+    snprintf(line1, sizeof(line1), "Temp: %2d.%d C    ", t_int, t_frac);
+    snprintf(line2, sizeof(line2), "Fan : %s", fan_str);
+
+    lcd_set_cursor(0, 0);
+    lcd_print(line1);
+    lcd_set_cursor(1, 0);
+    lcd_print(line2);
+}
+
+static void display_overheat(void)
+{
+    lcd_clear();
+    lcd_set_cursor(0, 0);
+    lcd_print("  !! OVERHEAT !!");
+    lcd_set_cursor(1, 0);
+    lcd_print(" Fan: FULL SPEED");
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  MAIN
+ * ═══════════════════════════════════════════════════════════ */
+
+int main(void)
+{
+    int16_t  temp_tenth = 0;
+    uint8_t  fan_duty   = FAN_OFF;
+    uint16_t adc_raw    = 0;
+
+    /* ── Peripheral initialisation ─────────────────────── */
+    lcd_init();
+    adc_init();
+    timer0_pwm_init();
+    timer1_init();
+    int0_init();
+    sei();                                 /* global interrupts ON      */
+
+    /* ── Startup splash ────────────────────────────────── */
+    lcd_set_cursor(0, 0);
+    lcd_print("  Temp Controller");
+    lcd_set_cursor(1, 0);
+    lcd_print("   Initializing.");
+    _delay_ms(1500);
+    lcd_clear();
+
+    /* ═══════════════════════════════════════════════════
+     *  Main loop
+     * ═══════════════════════════════════════════════════ */
+    while (1)
+    {
+        /* ── Emergency overheat (button pressed) ───────── */
+        if (overheat_flag)
+        {
+            fan_set_speed(FAN_FULL);
+            display_overheat();
+            _delay_ms(3000);               /* hold alert for 3 s        */
+            overheat_flag = 0;
+            lcd_clear();
+            continue;
+        }
+
+        /* ── 1-second sample tick (Timer1) ─────────────── */
+        if (sample_flag)
+        {
+            sample_flag = 0;
+
+            /* 1. Read temperature */
+            adc_raw    = adc_read(0);
+            temp_tenth = adc_to_temp_tenth(adc_raw);
+
+            /* 2. Determine fan speed */
+            int16_t temp_c = temp_tenth / 10;
+
+            if      (temp_c >= TEMP_OVERHEAT) fan_duty = FAN_FULL;
+            else if (temp_c >= TEMP_WARM)     fan_duty = FAN_MEDIUM;
+            else if (temp_c >= TEMP_COLD)     fan_duty = FAN_SLOW;
+            else                              fan_duty = FAN_OFF;
+
+            /* 3. Apply fan speed */
+            fan_set_speed(fan_duty);
+
+            /* 4. Update LCD */
+            display_normal(temp_tenth, fan_duty);
+        }
+    }
+
+    return 0;   /* never reached */
+}
